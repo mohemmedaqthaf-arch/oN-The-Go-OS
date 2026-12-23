@@ -1,122 +1,508 @@
-name: Build oN The Go Gaming OS ISO
+
+name: oN The Go OS - Gaming ISO Builder
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ontg-build
+  cancel-in-progress: false
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Free Disk Space on Runner
-        run: |
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /opt/ghc
-          sudo rm -rf "/usr/local/share/boost"
-          sudo docker image prune -a -f
+    name: Build oN The Go Gaming Edition
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
 
-      - name: Checkout Repository
+    steps:
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build Bootable oN The Go ISO
+      - name: Prepare build
         run: |
-          mkdir -p ${{ github.workspace }}/output
-          chmod -R 777 ${{ github.workspace }}/output
+          mkdir -p output
 
-          # Create a standalone script to prevent quote/syntax errors
-          cat << 'EOF' > ${{ github.workspace }}/build_inside_docker.sh
+      - name: Create ISO build script
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/build.sh" <<'BUILD'
           #!/usr/bin/env bash
-          set -ex
+          set -Eeuo pipefail
 
-          # 1. Initialize Pacman Keys
-          pacman-key --init
-          pacman-key --populate archlinux
           pacman -Sy --noconfirm archlinux-keyring
-          pacman -Syu --noconfirm archiso git wget sed
+          pacman -Syu --noconfirm archiso
 
-          # 2. Setup ArchISO Profile
-          mkdir -p /root/build
-          cp -r /usr/share/archiso/configs/releng /root/build/onthego
-          cd /root/build/onthego
+          PROFILE=/tmp/ontg-profile
+          ROOT="$PROFILE/airootfs"
+          OUT=/workspace/output
 
-          # 3. Enable Multilib for 32-bit Windows games
-          sed -i '/\[multilib\]/,/Include/ s/^#//' pacman.conf
+          rm -rf "$PROFILE" /tmp/ontg-work "$OUT"
+          mkdir -p "$PROFILE" "$OUT"
 
-          # 4. Add Essential Packages
-          cat << 'PKGLIST' >> packages.x86_64
-          base
-          linux
-          linux-firmware
-          intel-ucode
-          xorg-server
+          cp -a /usr/share/archiso/configs/releng/. "$PROFILE/"
+
+          # Enable multilib for Steam and 32-bit libraries.
+          cat >> "$PROFILE/pacman.conf" <<'EOF'
+
+          [multilib]
+          Include = /etc/pacman.d/mirrorlist
+          EOF
+
+          # Branding: retain Arch package identity.
+          sed -i 's/^iso_name=.*/iso_name="on-the-go"/' \
+            "$PROFILE/profiledef.sh"
+
+          sed -i 's/^iso_label=.*/iso_label="ONTG_1_1"/' \
+            "$PROFILE/profiledef.sh"
+
+          sed -i 's/^iso_publisher=.*/iso_publisher="oN The Go Project"/' \
+            "$PROFILE/profiledef.sh"
+
+          sed -i 's/^iso_application=.*/iso_application="oN The Go Gaming OS"/' \
+            "$PROFILE/profiledef.sh"
+
+          sed -i 's/^iso_version=.*/iso_version="1.1.0"/' \
+            "$PROFILE/profiledef.sh"
+
+          # Desktop and gaming packages.
+          cat >> "$PROFILE/packages.x86_64" <<'EOF'
+
+          # KDE desktop
           plasma-desktop
+          plasma-workspace
           plasma-nm
           plasma-pa
+          plasma-systemmonitor
+          kwin
           sddm
-          konsole
           dolphin
+          konsole
+          kate
+          ark
+          spectacle
+          systemsettings
+          kdialog
+          kde-cli-tools
+          xdg-desktop-portal
+          xdg-desktop-portal-kde
+          qt6-wayland
+          xorg-server
+          xorg-xwayland
+
+          # Appearance
+          breeze
+          breeze-gtk
+          breeze-icons
+          papirus-icon-theme
+          noto-fonts
+          noto-fonts-emoji
+
+          # CPU firmware and hardware
+          intel-ucode
+          amd-ucode
+          linux
+          linux-firmware
+          fwupd
+          smartmontools
+          nvme-cli
+
+          # Intel and AMD graphics
           mesa
           lib32-mesa
           vulkan-intel
           lib32-vulkan-intel
+          vulkan-radeon
+          lib32-vulkan-radeon
+          vulkan-icd-loader
+          lib32-vulkan-icd-loader
+          vulkan-tools
+          intel-media-driver
+          libva-utils
+
+          # Gaming
+          steam
           wine
-          wine-mono
-          wine-gecko
           winetricks
+          lutris
           gamemode
           lib32-gamemode
+          mangohud
+          lib32-mangohud
+          gamescope
+
+          # Audio
           pipewire
+          pipewire-alsa
           pipewire-pulse
           wireplumber
+          pavucontrol
+
+          # Networking
           networkmanager
+          bluez
+          bluez-utils
+
+          # Performance and monitoring
+          power-profiles-daemon
+          htop
+          btop
+          fastfetch
+          lm_sensors
+          sysstat
+
+          # Browser and system
+          firefox
+          flatpak
+          archinstall
           git
-          wget
           curl
+          wget
+          unzip
+          zip
           sudo
-          PKGLIST
-
-          # 5. OS Branding (oN The Go)
-          mkdir -p airootfs/etc
-          cat << 'ID' > airootfs/etc/os-release
-          NAME="oN The Go"
-          PRETTY_NAME="oN The Go Gaming OS"
-          ID=onthego
-          ID_LIKE=arch
-          ANSI_COLOR="0;36"
-          HOME_URL="https://github.com"
-          ID
-
-          echo "onthego" > airootfs/etc/hostname
-
-          # 6. Windows .EXE Direct Launcher
-          mkdir -p airootfs/usr/local/bin
-          cat << 'RUNNER' > airootfs/usr/local/bin/onthego-exe-run
-          #!/bin/bash
-          export WINEPREFIX="$HOME/.wine"
-          wine "$@"
-          RUNNER
-          chmod +x airootfs/usr/local/bin/onthego-exe-run
-
-          # 7. Compile the Bootable ISO
-          mkarchiso -v -w /tmp/archiso-tmp -o /output /root/build/onthego
-          chmod -R 777 /output
           EOF
 
-          chmod +x ${{ github.workspace }}/build_inside_docker.sh
+          awk '!seen[$0]++' "$PROFILE/packages.x86_64" \
+            > /tmp/ontg-packages
 
-          # Run container with cgroups and storage privileges
-          docker run --privileged \
-            --net=host \
-            --cgroupns=host \
-            -v /dev:/dev \
-            -v ${{ github.workspace }}/output:/output \
-            -v ${{ github.workspace }}/build_inside_docker.sh:/build.sh \
-            archlinux:latest /build.sh
+          cp /tmp/ontg-packages "$PROFILE/packages.x86_64"
 
-      - name: Upload Bootable ISO
+          # Create filesystem structure.
+          mkdir -p \
+            "$ROOT/usr/share/backgrounds" \
+            "$ROOT/usr/share/onthego" \
+            "$ROOT/usr/local/bin" \
+            "$ROOT/etc/skel/Desktop" \
+            "$ROOT/etc/skel/.config/autostart" \
+            "$ROOT/etc/skel/.config/MangoHud" \
+            "$ROOT/etc/skel/.config"
+
+          # Release information.
+          cat > "$ROOT/etc/onthego-release" <<'EOF'
+          NAME=oN The Go OS
+          VERSION=1.1.0
+          EDITION=Gaming
+          ARCH=x86_64
+          DESKTOP=KDE Plasma
+          RAM_TARGET=8GB
+          EOF
+
+          echo "on-the-go" > "$ROOT/etc/hostname"
+
+          # Purple wallpaper.
+          cat > "$ROOT/usr/share/backgrounds/on-the-go.svg" <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg"
+               width="1920" height="1080">
+            <defs>
+              <linearGradient id="bg" x1="0" y1="0"
+                              x2="1" y2="1">
+                <stop offset="0%" stop-color="#39145f"/>
+                <stop offset="50%" stop-color="#171b43"/>
+                <stop offset="100%" stop-color="#080916"/>
+              </linearGradient>
+              <radialGradient id="glow">
+                <stop offset="0%" stop-color="#a56cff"
+                      stop-opacity=".6"/>
+                <stop offset="100%" stop-color="#a56cff"
+                      stop-opacity="0"/>
+              </radialGradient>
+            </defs>
+            <rect width="1920" height="1080" fill="url(#bg)"/>
+            <circle cx="960" cy="450" r="650" fill="url(#glow)"/>
+            <text x="960" y="490" fill="white"
+                  text-anchor="middle" font-size="160"
+                  font-weight="bold" font-family="sans-serif">oN</text>
+            <text x="960" y="570" fill="#dacaff"
+                  text-anchor="middle" font-size="40"
+                  letter-spacing="15" font-family="sans-serif">THE GO</text>
+            <text x="960" y="640" fill="#aaa5d0"
+                  text-anchor="middle" font-size="20"
+                  letter-spacing="5" font-family="sans-serif">
+              GAMING EDITION
+            </text>
+          </svg>
+          EOF
+
+          cp "$ROOT/usr/share/backgrounds/on-the-go.svg" \
+             "$ROOT/usr/share/onthego/wallpaper.svg"
+
+          # FPS overlay defaults.
+          cat > "$ROOT/etc/skel/.config/MangoHud/MangoHud.conf" <<'EOF'
+          legacy_layout=false
+          fps
+          frametime
+          frame_timing
+          gpu_stats
+          gpu_temp
+          gpu_core_clock
+          gpu_mem_temp
+          gpu_mem_clock
+          cpu_stats
+          cpu_temp
+          cpu_mhz
+          ram
+          vram
+          gamemode
+          wine
+          position=top-left
+          background_alpha=0.35
+          font_size=20
+          round_corners=8
+          toggle_hud=Shift_R+F12
+          toggle_fps_limit=Shift_L+F1
+          fps_limit=0
+          fps_limit_method=late
+          EOF
+
+          # First boot wizard.
+          cat > "$ROOT/usr/local/bin/ontg-first-run" <<'EOF'
+          #!/bin/bash
+
+          set -u
+
+          CONFIG="$HOME/.config/onthego"
+          mkdir -p "$CONFIG"
+
+          if [[ -e "$CONFIG/setup-complete" ]]; then
+            exit 0
+          fi
+
+          kdialog --title "oN The Go Setup" \
+            --msgbox "Welcome to oN The Go OS Gaming Edition!\n\nLet's configure your desktop and gaming experience."
+
+          while true; do
+
+            choice=$(kdialog --title "oN The Go Setup" \
+              --menu "Choose your next setup action:" \
+              appearance "Purple desktop appearance" \
+              fps "Enable FPS overlay configuration" \
+              performance "Performance gaming profile" \
+              balanced "Balanced power profile" \
+              done "Finish first-time setup") || exit 0
+
+            case "$choice" in
+
+              appearance)
+                plasma-apply-colorscheme BreezeDark || true
+                plasma-apply-wallpaperimage \
+                  /usr/share/backgrounds/on-the-go.svg || true
+
+                kdialog --msgbox "Purple appearance configured."
+                ;;
+
+              fps)
+                mkdir -p "$HOME/.config/MangoHud"
+
+                cat > "$HOME/.config/onthego/fps-enabled" <<'FPS'
+          enabled
+          FPS
+
+                kdialog --msgbox "FPS overlay configured.\n\nSteam launch options:\nMANGOHUD=1 gamemoderun %command%"
+                ;;
+
+              performance)
+                if command -v powerprofilesctl >/dev/null; then
+                  powerprofilesctl set performance || true
+                fi
+
+                echo performance > "$CONFIG/power-profile"
+
+                kdialog --msgbox "Performance profile selected.\n\nGameMode will optimize supported games when launched with gamemoderun."
+                ;;
+
+              balanced)
+                if command -v powerprofilesctl >/dev/null; then
+                  powerprofilesctl set balanced || true
+                fi
+
+                echo balanced > "$CONFIG/power-profile"
+
+                kdialog --msgbox "Balanced profile selected."
+                ;;
+
+              done)
+                touch "$CONFIG/setup-complete"
+                kdialog --msgbox "Welcome to oN The Go!\nYour initial setup is complete."
+                exit 0
+                ;;
+
+            esac
+          done
+          EOF
+
+          chmod 755 "$ROOT/usr/local/bin/ontg-first-run"
+
+          # Gaming launcher.
+          cat > "$ROOT/usr/local/bin/ontg-steam" <<'EOF'
+          #!/bin/bash
+
+          FPS=0
+
+          if [[ -f "$HOME/.config/onthego/fps-enabled" ]]; then
+            FPS=1
+          fi
+
+          if [[ "$FPS" == 1 ]]; then
+            export MANGOHUD=1
+          fi
+
+          exec gamemoderun steam "$@"
+          EOF
+
+          chmod 755 "$ROOT/usr/local/bin/ontg-steam"
+
+          # First-run auto-launch.
+          cat > "$ROOT/etc/skel/.config/autostart/ontg-setup.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=oN The Go First Run Setup
+          Exec=/usr/local/bin/ontg-first-run
+          Terminal=false
+          X-KDE-autostart-after=panel
+          EOF
+
+          # Steam desktop shortcut.
+          cat > "$ROOT/etc/skel/Desktop/oN Gaming.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=oN Gaming
+          Comment=Launch Steam with gaming optimization
+          Exec=ontg-steam
+          Icon=steam
+          Terminal=false
+          Categories=Game;
+          EOF
+
+          # Installer shortcut.
+          cat > "$ROOT/etc/skel/Desktop/Install oN The Go.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Install oN The Go
+          Comment=Install the operating system
+          Exec=konsole -e archinstall
+          Icon=system-software-install
+          Terminal=false
+          Categories=System;
+          EOF
+
+          # Default dark desktop.
+          cat > "$ROOT/etc/skel/.config/kdeglobals" <<'EOF'
+          [General]
+          ColorScheme=BreezeDark
+
+          [Icons]
+          Theme=breeze-dark
+          EOF
+
+          # Enable services.
+          mkdir -p "$ROOT/etc/systemd/system/multi-user.target.wants"
+
+          for service in NetworkManager bluetooth \
+                         power-profiles-daemon; do
+            if [[ -e "/usr/lib/systemd/system/$service.service" ]]; then
+              ln -sfn "/usr/lib/systemd/system/$service.service" \
+                "$ROOT/etc/systemd/system/multi-user.target.wants/$service.service"
+            fi
+          done
+
+          # Build the ISO.
+          mkarchiso -v \
+            -w /tmp/ontg-work \
+            -o "$OUT" \
+            "$PROFILE"
+
+          BUILT=$(find "$OUT" -maxdepth 1 \
+            -type f -name '*.iso' | head -n 1)
+
+          test -n "$BUILT"
+
+          cp "$BUILT" "$OUT/oN_The_Go_Gaming_1.1_amd64.iso"
+
+          cd "$OUT"
+
+          sha256sum oN_The_Go_Gaming_1.1_amd64.iso \
+            > SHA256SUMS
+
+          cat > FEATURES.txt <<'EOF'
+          oN The Go OS Gaming Edition 1.1
+
+          Architecture: AMD64
+          Desktop: KDE Plasma
+          Live environment: Archiso
+          Installer: Archinstall terminal launcher
+
+          FIRST RUN
+          - Purple appearance setup
+          - FPS overlay configuration
+          - Performance profile
+          - Balanced profile
+
+          GAMING
+          - Steam
+          - Wine
+          - Lutris
+          - GameMode
+          - MangoHud
+          - Gamescope
+
+          MONITORING
+          - FPS
+          - Frame time
+          - GPU statistics
+          - GPU temperature
+          - CPU statistics
+          - RAM and VRAM
+
+          Hardware support and 8GB minimum target
+          require testing on physical computers.
+          EOF
+
+          ls -lh "$OUT"
+
+          BUILD
+
+          chmod +x "$RUNNER_TEMP/build.sh"
+
+      - name: Compile operating system
+        run: |
+          docker run \
+            --rm \
+            --privileged \
+            --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$RUNNER_TEMP/build.sh:/build.sh:ro" \
+            archlinux:latest \
+            bash /build.sh
+
+      - name: Check release files
+        run: |
+          set -euo pipefail
+
+          ISO="output/oN_The_Go_Gaming_1.1_amd64.iso"
+
+          test -s "$ISO"
+          file "$ISO"
+
+          xorriso -indev "$ISO" \
+            -report_el_torito plain
+
+          sha256sum -c output/SHA256SUMS
+
+      - name: Upload final ISO
         uses: actions/upload-artifact@v4
         with:
-          name: oN-The-Go-Bootable-ISO
-          path: output/*.iso
+          name: oN-The-Go-Gaming-Edition-1.1
+          path: |
+            output/oN_The_Go_Gaming_1.1_amd64.iso
+            output/SHA256SUMS
+            output/FEATURES.txt
+          compression-level: 0
+          retention-days: 30
           if-no-files-found: error
-          retention-days: 7
