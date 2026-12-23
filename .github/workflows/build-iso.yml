@@ -5,149 +5,115 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Prepare Host Storage & Loop Devices
+      - name: Free Disk Space on Runner
         run: |
-          # 1. Load kernel modules required to make bootable ISOs
-          sudo modprobe loop
-          sudo modprobe overlay
-          sudo modprobe squashfs
-
-          # 2. Free up disk space on the virtual runner
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
           sudo rm -rf "/usr/local/share/boost"
+          sudo docker image prune -a -f
 
-          # 3. Create and permission output folder
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Build Bootable oN The Go ISO
+        run: |
           mkdir -p ${{ github.workspace }}/output
           chmod -R 777 ${{ github.workspace }}/output
 
-      - name: Compile oN The Go Operating System
-        run: |
-          docker run --privileged --rm \
+          # Create a standalone script to prevent quote/syntax errors
+          cat << 'EOF' > ${{ github.workspace }}/build_inside_docker.sh
+          #!/usr/bin/env bash
+          set -ex
+
+          # 1. Initialize Pacman Keys
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Sy --noconfirm archlinux-keyring
+          pacman -Syu --noconfirm archiso git wget sed
+
+          # 2. Setup ArchISO Profile
+          mkdir -p /root/build
+          cp -r /usr/share/archiso/configs/releng /root/build/onthego
+          cd /root/build/onthego
+
+          # 3. Enable Multilib for 32-bit Windows games
+          sed -i '/\[multilib\]/,/Include/ s/^#//' pacman.conf
+
+          # 4. Add Essential Packages
+          cat << 'PKGLIST' >> packages.x86_64
+          base
+          linux
+          linux-firmware
+          intel-ucode
+          xorg-server
+          plasma-desktop
+          plasma-nm
+          plasma-pa
+          sddm
+          konsole
+          dolphin
+          mesa
+          lib32-mesa
+          vulkan-intel
+          lib32-vulkan-intel
+          wine
+          wine-mono
+          wine-gecko
+          winetricks
+          gamemode
+          lib32-gamemode
+          pipewire
+          pipewire-pulse
+          wireplumber
+          networkmanager
+          git
+          wget
+          curl
+          sudo
+          PKGLIST
+
+          # 5. OS Branding (oN The Go)
+          mkdir -p airootfs/etc
+          cat << 'ID' > airootfs/etc/os-release
+          NAME="oN The Go"
+          PRETTY_NAME="oN The Go Gaming OS"
+          ID=onthego
+          ID_LIKE=arch
+          ANSI_COLOR="0;36"
+          HOME_URL="https://github.com"
+          ID
+
+          echo "onthego" > airootfs/etc/hostname
+
+          # 6. Windows .EXE Direct Launcher
+          mkdir -p airootfs/usr/local/bin
+          cat << 'RUNNER' > airootfs/usr/local/bin/onthego-exe-run
+          #!/bin/bash
+          export WINEPREFIX="$HOME/.wine"
+          wine "$@"
+          RUNNER
+          chmod +x airootfs/usr/local/bin/onthego-exe-run
+
+          # 7. Compile the Bootable ISO
+          mkarchiso -v -w /tmp/archiso-tmp -o /output /root/build/onthego
+          chmod -R 777 /output
+          EOF
+
+          chmod +x ${{ github.workspace }}/build_inside_docker.sh
+
+          # Run container with cgroups and storage privileges
+          docker run --privileged \
+            --net=host \
+            --cgroupns=host \
             -v /dev:/dev \
             -v ${{ github.workspace }}/output:/output \
-            archlinux:latest bash -c "
-              set -ex
+            -v ${{ github.workspace }}/build_inside_docker.sh:/build.sh \
+            archlinux:latest /build.sh
 
-              echo '==> Initializing Keys & Updating Mirrorlist...'
-              pacman-key --init
-              pacman-key --populate archlinux
-              pacman -Sy --noconfirm archlinux-keyring
-              pacman -Syu --noconfirm archiso git wget sed sudo
-
-              echo '==> Cloning Profile...'
-              cp -r /usr/share/archiso/configs/releng /build
-              cd /build
-
-              echo '==> Enabling 32-bit Multilib for Windows Games...'
-              sed -i '/\[multilib\]/,/Include/ s/^#//' pacman.conf
-
-              echo '==> Adding Intel Drivers, macOS Desktop, and Wine Engine...'
-              cat << 'EOF' >> packages.x86_64
-              base
-              linux
-              linux-firmware
-              intel-ucode
-              xorg-server
-              plasma-desktop
-              plasma-nm
-              plasma-pa
-              sddm
-              konsole
-              dolphin
-              mesa
-              lib32-mesa
-              vulkan-intel
-              lib32-vulkan-intel
-              wine
-              wine-mono
-              wine-gecko
-              winetricks
-              gamemode
-              lib32-gamemode
-              pipewire
-              pipewire-pulse
-              wireplumber
-              networkmanager
-              git
-              wget
-              curl
-              sudo
-              EOF
-
-              echo '==> Branding OS as oN The Go...'
-              mkdir -p airootfs/etc
-              cat << 'EOF' > airootfs/etc/os-release
-              NAME=\"oN The Go\"
-              PRETTY_NAME=\"oN The Go Gaming OS\"
-              ID=onthego
-              ID_LIKE=arch
-              ANSI_COLOR=\"0;36\"
-              HOME_URL=\"https://github.com\"
-              EOF
-
-              cat << 'EOF' > airootfs/etc/hostname
-              onthego
-              EOF
-
-              echo '==> Creating Desktop Auto-Login...'
-              mkdir -p airootfs/etc/sddm.conf.d
-              cat << 'EOF' > airootfs/etc/sddm.conf.d/autologin.conf
-              [Autologin]
-              User=liveuser
-              Session=plasma
-              EOF
-
-              mkdir -p airootfs/etc/sudoers.d
-              echo 'liveuser ALL=(ALL) NOPASSWD: ALL' > airootfs/etc/sudoers.d/liveuser
-
-              echo '==> Configuring User Services & Permissions...'
-              cat << 'EOF' >> airootfs/root/customize_airootfs.sh
-              useradd -m -p '' -g users -G wheel,audio,video,input,storage liveuser || true
-              systemctl enable sddm
-              systemctl enable NetworkManager
-              EOF
-              chmod +x airootfs/root/customize_airootfs.sh
-
-              echo '==> Adding Double-Click .EXE Game Launcher...'
-              mkdir -p airootfs/usr/local/bin
-              cat << 'EOF' > airootfs/usr/local/bin/onthego-run
-              #!/bin/bash
-              export WINEPREFIX=\"\$HOME/.wine\"
-              export WINEFSYNC=1
-              export WINEESYNC=1
-              wine \"\$@\"
-              EOF
-              chmod +x airootfs/usr/local/bin/onthego-run
-
-              mkdir -p airootfs/usr/share/applications
-              cat << 'EOF' > airootfs/usr/share/applications/onthego-runner.desktop
-              [Desktop Entry]
-              Type=Application
-              Name=oN The Go Game Engine
-              Exec=/usr/local/bin/onthego-run %f
-              MimeType=application/x-ms-dos-executable;application/x-msi;
-              Icon=wine
-              Terminal=false
-              StartupNotify=true
-              EOF
-
-              echo '==> Building Bootable Hybrid ISO...'
-              mkarchiso -v -w /tmp/archiso-tmp -o /output /build
-              chmod -R 777 /output
-            "
-
-      - name: Verify ISO File
-        run: |
-          ls -lah ${{ github.workspace }}/output/
-
-      - name: Upload oN The Go ISO
+      - name: Upload Bootable ISO
         uses: actions/upload-artifact@v4
         with:
           name: oN-The-Go-Bootable-ISO
