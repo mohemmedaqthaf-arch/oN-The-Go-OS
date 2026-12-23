@@ -7,93 +7,82 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Free Disk Space on Cloud Runner
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Free Disk Space
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
           sudo rm -rf "/usr/local/share/boost"
 
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Build oN The Go ISO via Container
+      - name: Build oN The Go ISO
         run: |
-          mkdir -p output
-          docker run --privileged --rm \
-            -v ${{ github.workspace }}/output:/output \
-            archlinux:latest bash -c '
-              set -e
+          mkdir -p ${{ github.workspace }}/output
+          chmod -R 777 ${{ github.workspace }}/output
 
-              echo "==> 1. Initializing Security Keys..."
+          docker run --privileged --rm \
+            -v ${{ github.workspace }}/output:/out \
+            archlinux:base-devel bash -c "
+              set -xe
+              
+              # 1. Update keys & install build tools
               pacman-key --init
               pacman-key --populate archlinux
               pacman -Sy --noconfirm archlinux-keyring
-              pacman -Syu --noconfirm archiso git wget curl sudo
+              pacman -Syu --noconfirm archiso git wget
 
-              echo "==> 2. Setting up Build Workspace..."
-              mkdir -p /root/iso_build
-              cp -r /usr/share/archiso/configs/releng/ /root/iso_build/onthego
-              cd /root/iso_build/onthego
+              # 2. Setup build profile
+              mkdir -p /build
+              cp -r /usr/share/archiso/configs/releng /build/onthego
+              cd /build/onthego
 
-              echo "==> 3. Configuring Repositories..."
-              cat << "EOF" >> pacman.conf
+              # 3. Enable Multilib for 32-bit Windows games
+              sed -i '/\[multilib\]/,/Include/ s/^#//' pacman.conf
 
-              [multilib]
-              Include = /etc/pacman.d/mirrorlist
-              EOF
-
-              echo "==> 4. Adding OS Packages..."
-              cat << "EOF" >> packages.x86_64
-              intel-ucode
-              mesa
-              lib32-mesa
-              vulkan-intel
-              lib32-vulkan-intel
-              plasma-desktop
-              plasma-wayland-session
-              konsole
-              dolphin
-              pipewire
-              pipewire-pulse
-              pipewire-alsa
-              wine
-              winetricks
-              gamemode
-              lib32-gamemode
-              networkmanager
-              calamares
-              git
-              wget
-              EOF
-
-              echo "==> 5. Setting oN The Go OS Identity..."
+              # 4. Add OS Branding
               mkdir -p airootfs/etc
-              cat << "EOF" > airootfs/etc/os-release
-              NAME="oN The Go"
-              PRETTY_NAME="oN The Go Gaming OS"
+              cat << 'EOF' > airootfs/etc/os-release
+              NAME=\"oN The Go\"
+              PRETTY_NAME=\"oN The Go Gaming OS\"
               ID=onthego
               ID_LIKE=arch
-              ANSI_COLOR="0;36"
-              HOME_URL="https://github.com"
               EOF
 
-              echo "==> 6. Creating Double-Click .EXE Handler..."
+              # 5. Add Windows .EXE Runner
               mkdir -p airootfs/usr/local/bin
-              cat << "EOF" > airootfs/usr/local/bin/onthego-exe-run
+              cat << 'EOF' > airootfs/usr/local/bin/onthego-exe-run
               #!/bin/bash
-              export WINEPREFIX="\$HOME/.local/share/onthego/wine"
-              gamemoderun wine "\$@"
+              wine \"\$@\"
               EOF
               chmod +x airootfs/usr/local/bin/onthego-exe-run
 
-              echo "==> 7. Compiling Bootable ISO..."
-              mkarchiso -v -w /tmp/archiso-tmp -o /output /root/iso_build/onthego
-            '
+              # 6. Essential Packages
+              cat << 'EOF' >> packages.x86_64
+              xorg-server
+              plasma-desktop
+              konsole
+              dolphin
+              mesa
+              vulkan-intel
+              wine
+              networkmanager
+              calamares
+              EOF
 
-      - name: Upload Completed ISO File
+              # 7. Build directly to /out
+              mkarchiso -v -w /tmp/archiso-tmp -o /out /build/onthego
+              chmod -R 777 /out
+            "
+
+      - name: Verify ISO File
+        run: |
+          ls -lah ${{ github.workspace }}/output/
+
+      - name: Upload oN The Go ISO
         uses: actions/upload-artifact@v4
         with:
           name: oN-The-Go-Bootable-ISO
           path: output/*.iso
-          retention-days: 7
+          if-no-files-found: error
