@@ -7,94 +7,93 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Free Disk Space on Cloud Runner
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf "/usr/local/share/boost"
+
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Install Arch Build Engine
+      - name: Build oN The Go ISO via Container
         run: |
-          sudo apt-get update
-          sudo apt-get install -y arch-install-scripts qemu-utils
+          mkdir -p output
+          docker run --privileged --rm \
+            -v ${{ github.workspace }}/output:/output \
+            archlinux:latest bash -c '
+              set -e
 
-      - name: Build oN The Go ISO
-        run: |
-          docker run --privileged --rm -v ${{ github.workspace }}:/workspace archlinux:latest bash -c '
-            pacman -Syu --noconfirm archiso git sudo wget
+              echo "==> 1. Initializing Security Keys..."
+              pacman-key --init
+              pacman-key --populate archlinux
+              pacman -Sy --noconfirm archlinux-keyring
+              pacman -Syu --noconfirm archiso git wget curl sudo
 
-            # 1. Setup Build Environment
-            mkdir -p /build
-            cp -r /usr/share/archiso/configs/releng/ /build/onthego
-            cd /build/onthego
+              echo "==> 2. Setting up Build Workspace..."
+              mkdir -p /root/iso_build
+              cp -r /usr/share/archiso/configs/releng/ /root/iso_build/onthego
+              cd /root/iso_build/onthego
 
-            # 2. Add CachyOS Intel Performance Repositories
-            cat << "EOF" >> pacman.conf
-          [cachyos-v3]
-          SigLevel = Optional TrustAll
-          Server = https://mirror.cachyos.org/repo/x86_64_v3/cachyos-v3/
+              echo "==> 3. Configuring Repositories..."
+              cat << "EOF" >> pacman.conf
 
-          [cachyos]
-          SigLevel = Optional TrustAll
-          Server = https://mirror.cachyos.org/repo/x86_64/cachyos/
+              [multilib]
+              Include = /etc/pacman.d/mirrorlist
+              EOF
 
-          [multilib]
-          Include = /etc/pacman.d/mirrorlist
-          EOF
+              echo "==> 4. Adding OS Packages..."
+              cat << "EOF" >> packages.x86_64
+              intel-ucode
+              mesa
+              lib32-mesa
+              vulkan-intel
+              lib32-vulkan-intel
+              plasma-desktop
+              plasma-wayland-session
+              konsole
+              dolphin
+              pipewire
+              pipewire-pulse
+              pipewire-alsa
+              wine
+              winetricks
+              gamemode
+              lib32-gamemode
+              networkmanager
+              calamares
+              git
+              wget
+              EOF
 
-            # 3. Add Packages (macOS UI + Windows .EXE Engine + Intel Drivers)
-            cat << "EOF" >> packages.x86_64
-          linux-cachyos
-          linux-cachyos-headers
-          intel-ucode
-          mesa
-          lib32-mesa
-          vulkan-intel
-          lib32-vulkan-intel
-          plasma-meta
-          plasma-wayland-session
-          kde-applications-meta
-          pipewire
-          pipewire-pulse
-          wine-ge-custom
-          winetricks
-          gamemode
-          mangohud
-          steam
-          lutris
-          networkmanager
-          calamares
-          git
-          wget
-          EOF
+              echo "==> 5. Setting oN The Go OS Identity..."
+              mkdir -p airootfs/etc
+              cat << "EOF" > airootfs/etc/os-release
+              NAME="oN The Go"
+              PRETTY_NAME="oN The Go Gaming OS"
+              ID=onthego
+              ID_LIKE=arch
+              ANSI_COLOR="0;36"
+              HOME_URL="https://github.com"
+              EOF
 
-            # 4. Brand the OS as "oN The Go"
-            mkdir -p airootfs/etc
-            cat << "EOF" > airootfs/etc/os-release
-          NAME="oN The Go"
-          PRETTY_NAME="oN The Go"
-          ID=onthego
-          ID_LIKE=arch
-          ANSI_COLOR="0;36"
-          HOME_URL="https://github.com/${{ github.repository }}"
-          LOGO=onthego
-          EOF
+              echo "==> 6. Creating Double-Click .EXE Handler..."
+              mkdir -p airootfs/usr/local/bin
+              cat << "EOF" > airootfs/usr/local/bin/onthego-exe-run
+              #!/bin/bash
+              export WINEPREFIX="\$HOME/.local/share/onthego/wine"
+              gamemoderun wine "\$@"
+              EOF
+              chmod +x airootfs/usr/local/bin/onthego-exe-run
 
-            # 5. Create Auto .EXE Double-Click Runner
-            mkdir -p airootfs/usr/local/bin
-            cat << "EOF" > airootfs/usr/local/bin/onthego-runner
-          #!/bin/bash
-          export WINEPREFIX="$HOME/.local/share/onthego/wine"
-          export WINEFSYNC=1
-          export WINEESYNC=1
-          gamemoderun wine "$1"
-          EOF
-            chmod +x airootfs/usr/local/bin/onthego-runner
+              echo "==> 7. Compiling Bootable ISO..."
+              mkarchiso -v -w /tmp/archiso-tmp -o /output /root/iso_build/onthego
+            '
 
-            # 6. Build the ISO
-            mkdir -p /workspace/output
-            mkarchiso -v -w /tmp/archiso-tmp -o /workspace/output /build/onthego
-          '
-
-      - name: Upload oN The Go ISO
+      - name: Upload Completed ISO File
         uses: actions/upload-artifact@v4
         with:
           name: oN-The-Go-Bootable-ISO
           path: output/*.iso
+          retention-days: 7
