@@ -7,25 +7,142 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Free Disk Space on Runner
+      - name: Free Disk Space
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
           sudo rm -rf "/usr/local/share/boost"
 
-      - name: Checkout Code
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Run Build System
+      - name: Build Bootable oN The Go ISO
         run: |
-          mkdir -p ${{ github.workspace }}/output
-          chmod +x ${{ github.workspace }}/build.sh
+          mkdir -p output
+          chmod -R 777 output
 
           docker run --privileged --rm \
-            -v ${{ github.workspace }}/output:/out \
-            -v ${{ github.workspace }}/build.sh:/build.sh \
-            archlinux:latest /build.sh
+            -v ${{ github.workspace }}/output:/output \
+            archlinux:latest bash -c '
+              set -ex
+
+              # 1. Setup loop devices
+              for i in $(seq 0 15); do
+                [ -e /dev/loop$i ] || mknod -m 0660 /dev/loop$i b 7 $i
+              done
+
+              # 2. Update keyring and install ISO tools
+              pacman-key --init
+              pacman-key --populate archlinux
+              pacman -Sy --noconfirm archlinux-keyring
+              pacman -Syu --noconfirm archiso git wget sudo
+
+              # 3. Setup ArchISO Profile
+              mkdir -p /build
+              cp -r /usr/share/archiso/configs/releng /build/onthego
+              cd /build/onthego
+
+              # 4. Enable 32-bit Multilib for Windows games
+              cat << "EOF" >> pacman.conf
+
+              [multilib]
+              Include = /etc/pacman.d/mirrorlist
+              EOF
+
+              # 5. Add Guaranteed Official Packages
+              cat << "EOF" >> packages.x86_64
+              base
+              linux
+              linux-headers
+              linux-firmware
+              intel-ucode
+              mesa
+              lib32-mesa
+              vulkan-intel
+              lib32-vulkan-intel
+              xorg-server
+              plasma-desktop
+              plasma-nm
+              plasma-pa
+              dolphin
+              konsole
+              sddm
+              wine
+              wine-gecko
+              wine-mono
+              winetricks
+              gamemode
+              lib32-gamemode
+              pipewire
+              pipewire-pulse
+              wireplumber
+              networkmanager
+              git
+              wget
+              curl
+              sudo
+              archinstall
+              EOF
+
+              # 6. Brand OS as oN The Go
+              mkdir -p airootfs/etc
+              cat << "EOF" > airootfs/etc/os-release
+              NAME="oN The Go"
+              PRETTY_NAME="oN The Go Gaming OS"
+              ID=onthego
+              ID_LIKE=arch
+              ANSI_COLOR="0;36"
+              HOME_URL="https://github.com"
+              EOF
+
+              cat << "EOF" > airootfs/etc/hostname
+              onthego-pc
+              EOF
+
+              # 7. Create Windows .EXE Auto-Runner
+              mkdir -p airootfs/usr/local/bin
+              cat << "EOF" > airootfs/usr/local/bin/onthego-exe-run
+              #!/bin/bash
+              export WINEPREFIX="$HOME/.wine"
+              export WINEFSYNC=1
+              export WINEESYNC=1
+              if command -v gamemoderun &> /dev/null; then
+                  gamemoderun wine "$@"
+              else
+                  wine "$@"
+              fi
+              EOF
+              chmod +x airootfs/usr/local/bin/onthego-exe-run
+
+              # 8. Add Desktop Shortcut for Installing OS
+              mkdir -p airootfs/etc/skel/Desktop
+              cat << "EOF" > airootfs/etc/skel/Desktop/install-onthego.desktop
+              [Desktop Entry]
+              Type=Application
+              Name=Install oN The Go
+              Exec=konsole -e sudo archinstall
+              Icon=system-software-install
+              Terminal=false
+              EOF
+              chmod +x airootfs/etc/skel/Desktop/install-onthego.desktop
+
+              # 9. Kernel Tweaks for Low-Latency Intel Gaming
+              mkdir -p airootfs/etc/sysctl.d
+              cat << "EOF" > airootfs/etc/sysctl.d/99-onthego.conf
+              vm.max_map_count=2147483642
+              vm.swappiness=10
+              kernel.split_lock_mitigate=0
+              EOF
+
+              # 10. Enable Services
+              mkdir -p airootfs/etc/systemd/system/multi-user.target.wants
+              ln -sf /usr/lib/systemd/system/NetworkManager.service airootfs/etc/systemd/system/multi-user.target.wants/NetworkManager.service
+
+              # 11. Compile the Bootable ISO
+              mkarchiso -v -w /tmp/archiso-tmp -o /output /build/onthego
+              chmod -R 777 /output
+            '
 
       - name: Upload oN The Go ISO
         uses: actions/upload-artifact@v4
